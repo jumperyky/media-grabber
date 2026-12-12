@@ -91,6 +91,7 @@ const DOWNLOAD_ROOT = ['C:', 'Users', 'test', 'Downloads', ''].join(SEP);
 let headersListener = null;
 let messageListener = null;
 let tabUpdatedListener = null;
+let tabRemovedListener = null;
 
 function listenerSlot(assign) {
   return { addListener: (fn) => assign(fn) };
@@ -124,7 +125,7 @@ globalThis.chrome = {
   webRequest: { onHeadersReceived: listenerSlot((fn) => { headersListener = fn; }) },
   tabs: {
     onUpdated: listenerSlot((fn) => { tabUpdatedListener = fn; }),
-    onRemoved: listenerSlot(() => {}),
+    onRemoved: listenerSlot((fn) => { tabRemovedListener = fn; }),
     get: async (id) => ({ id, title: 'タブのタイトル', url: 'https://example.com/watch' }),
   },
   downloads: {
@@ -317,6 +318,76 @@ check('失敗したジョブがエラーとして残る',
   jobsAfterError.jobs.some((j) => j.state === 'error' && j.error.includes('暗号化')));
 check('失敗時はファイルを保存しない', calls.downloads.length === 0);
 
+// ---------------------------------------------------------------------------
+// ダウンロードはタブと無関係に続くので、移動・別タブ・タブを閉じた後も見失わないこと
+section('6. ページを移動してもダウンロード中のものを確認できること');
+
+const OTHER_TAB = 2;
+let finishStream = null;
+let abortStream = null;
+const streamParts = { ok: true, parts: [{ role: 'video', ext: 'ts', blobUrl: 'blob:stream', bytes: 10 }] };
+// 実際の offscreen と同じく、ABORT を受けると取得中の要求がエラーで返る
+offscreenResponder = async (msg) => {
+  if (msg.type === 'DOWNLOAD_STREAM') {
+    return new Promise((resolve) => {
+      finishStream = () => resolve(streamParts);
+      abortStream = () => resolve({ ok: false, error: '中断しました' });
+    });
+  }
+  if (msg.type === 'ABORT' && abortStream) abortStream();
+  return { ok: true };
+};
+const started = await sendToBackground({ type: 'START_DOWNLOAD', tabId: TAB, itemId: hlsItem.id });
+await new Promise((r) => setTimeout(r, 50));
+const runningId = started.jobId;
+const findJob = (res, id) => res.jobs.find((j) => j.id === id);
+
+let res = await sendToBackground({ type: 'LIST', tabId: OTHER_TAB });
+check('別のタブのポップアップにもダウンロード中のものが出る',
+  findJob(res, runningId)?.state === 'running', JSON.stringify(res.jobs.map((j) => j.id + ':' + j.state)));
+check('別のタブで始めたものとして印が付く', findJob(res, runningId)?.fromOtherTab === true);
+check('元のページの URL を持っている', findJob(res, runningId)?.pageUrl === 'https://example.com/watch');
+res = await sendToBackground({ type: 'LIST', tabId: TAB });
+check('始めたタブでは印が付かない', findJob(res, runningId)?.fromOtherTab === false);
+
+tabUpdatedListener(TAB, { url: 'https://example.com/next' });
+res = await sendToBackground({ type: 'LIST', tabId: TAB });
+check('同じタブでページを移動しても残る', findJob(res, runningId)?.state === 'running');
+
+tabRemovedListener(TAB);
+res = await sendToBackground({ type: 'LIST', tabId: OTHER_TAB });
+check('元のタブを閉じても残る', findJob(res, runningId)?.state === 'running');
+
+const errorJobsBefore = res.jobs.filter((j) => j.state === 'error').length;
+await sendToBackground({ type: 'CLEAR', tabId: OTHER_TAB });
+res = await sendToBackground({ type: 'LIST', tabId: OTHER_TAB });
+check('消去してもダウンロード中のものは残る', findJob(res, runningId)?.state === 'running');
+check('消去で終わったものは消える', errorJobsBefore > 0 && res.jobs.every((j) => j.state !== 'error'),
+  errorJobsBefore + ' -> ' + JSON.stringify(res.jobs.map((j) => j.state)));
+
+await sendToBackground({ type: 'JOB_PROGRESS', jobId: runningId, progress: { completed: 1, total: 4, bytes: 5 } });
+res = await sendToBackground({ type: 'LIST', tabId: OTHER_TAB });
+check('進捗が反映される', findJob(res, runningId)?.progress?.completed === 1);
+
+finishStream();
+await new Promise((r) => setTimeout(r, 100));
+res = await sendToBackground({ type: 'LIST', tabId: OTHER_TAB });
+check('タブを閉じた後でも完了まで進む', findJob(res, runningId)?.state === 'done',
+  JSON.stringify(findJob(res, runningId)));
+check('完了時刻を記録する', typeof findJob(res, runningId)?.finishedAt === 'number');
+
+// 中断した直後に進捗が届いても「取得中」に戻らないこと
+fireHeaders('https://cdn2.example.com/live.m3u8', 'application/vnd.apple.mpegurl', 1200, OTHER_TAB);
+const otherItem = (await sendToBackground({ type: 'LIST', tabId: OTHER_TAB })).items.find((i) => i.kind === 'hls');
+const startedCancel = await sendToBackground({ type: 'START_DOWNLOAD', tabId: OTHER_TAB, itemId: otherItem.id });
+await new Promise((r) => setTimeout(r, 50));
+await sendToBackground({ type: 'CANCEL', jobId: startedCancel.jobId });
+await sendToBackground({ type: 'JOB_PROGRESS', jobId: startedCancel.jobId, progress: { completed: 2, total: 4, bytes: 9 } });
+res = await sendToBackground({ type: 'LIST', tabId: OTHER_TAB });
+check('中断後に届いた進捗で取得中に戻らない', findJob(res, startedCancel.jobId)?.state === 'error',
+  JSON.stringify(findJob(res, startedCancel.jobId)));
+
+// 後続の確認のため、元のタブの検出結果を戻しておく
 tabUpdatedListener(TAB, { url: 'https://example.com/other' });
 const afterNav = await sendToBackground({ type: 'LIST', tabId: TAB });
 check('ページ遷移で検出結果をリセット', afterNav.items.length === 0);

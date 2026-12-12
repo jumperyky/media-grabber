@@ -1,5 +1,5 @@
 // Service Worker: メディア検出・状態管理・ダウンロード指示を担当する。
-import { classifyMedia, suggestFilename } from './lib/util.js';
+import { classifyMedia, suggestFilename, isActiveJob, visibleJobs, FINISHED_JOB_TTL_MS } from './lib/util.js';
 import { buildMergeBat, buildConvertBat, mp4NameFor } from './lib/batch.js';
 import { encodeCp932, encodeBatchFile } from './lib/cp932.js';
 
@@ -220,6 +220,7 @@ function notifyPopup(message) {
 function setJob(jobId, patch) {
   const job = jobs.get(jobId) || { id: jobId };
   Object.assign(job, patch);
+  if (!isActiveJob(job) && job.state !== undefined && !job.finishedAt) job.finishedAt = Date.now();
   jobs.set(jobId, job);
   notifyPopup({ type: 'JOB_UPDATE', job });
   return job;
@@ -256,6 +257,11 @@ async function downloadStreamJob(jobId, item, settings, variantIndex) {
   await ensureOffscreen();
   await setRefererRule(jobId, item.url, item.pageUrl);
 
+  // 準備中に中断された場合は始めない（「取得中」に戻さない）
+  if (!isActiveJob(jobs.get(jobId))) {
+    await clearRefererRule(jobId);
+    throw new Error('中断しました');
+  }
   setJob(jobId, { state: 'running', progress: { completed: 0, total: 0, bytes: 0 } });
 
   const result = await chrome.runtime.sendMessage({
@@ -426,6 +432,7 @@ async function startDownload({ tabId, itemId, variantIndex }) {
     kind: item.kind,
     url: item.url,
     title: enriched.title,
+    pageUrl: enriched.pageUrl,
     state: 'starting',
     startedAt: Date.now(),
   });
@@ -525,7 +532,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             thumbnail: item.thumbnail || page.thumbnail || null,
             duration: item.duration || page.duration || 0,
           }));
-        const tabJobs = [...jobs.values()].filter((j) => j.tabId === tabId).sort((a, b) => b.startedAt - a.startedAt);
+        // 表示期間を過ぎた終了済みジョブは捨てる（記録が増え続けないように）
+        const now = Date.now();
+        for (const [id, job] of jobs) {
+          if (!isActiveJob(job) && now - (job.finishedAt || job.startedAt || 0) >= FINISHED_JOB_TTL_MS) jobs.delete(id);
+        }
+        // ダウンロードはタブと無関係に続くので、別のタブで始めたものも表示する
+        const tabJobs = visibleJobs(jobs.values(), tabId, now);
         sendResponse({
           ok: true,
           items,
@@ -576,7 +589,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       case 'CLEAR': {
         clearTab(msg.tabId);
-        for (const [id, job] of jobs) if (job.tabId === msg.tabId) jobs.delete(id);
+        // 途中のダウンロードは消さない（表示から消えても裏では続くため、見失わないように）。
+        // 終わったものはどのタブで始めたものでも一緒に表示しているので、まとめて消す。
+        for (const [id, job] of jobs) if (!isActiveJob(job)) jobs.delete(id);
         sendResponse({ ok: true });
         break;
       }
@@ -589,7 +604,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       case 'JOB_PROGRESS': {
         const job = jobs.get(msg.jobId);
-        if (job) setJob(msg.jobId, { progress: msg.progress, state: 'running' });
+        // 中断した直後に届いた進捗で「取得中」に戻さない
+        if (job && isActiveJob(job)) setJob(msg.jobId, { progress: msg.progress, state: 'running' });
         sendResponse({ ok: true });
         break;
       }
