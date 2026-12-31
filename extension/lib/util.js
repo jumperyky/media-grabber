@@ -118,3 +118,24 @@ export function mergeCommand(videoFile, audioFile, outFile) {
   const q = (s) => `"${s}"`;
   return `ffmpeg -i ${q(videoFile)} -i ${q(audioFile)} -c copy ${q(outFile)}`;
 }
+
+/** 終わったジョブ（完了・エラー・中断）をポップアップに残しておく時間。 */
+export const FINISHED_JOB_TTL_MS = 10 * 60 * 1000;
+
+/** まだ取得・保存の途中にあるジョブか。 */
+export function isActiveJob(job) {
+  return job.state === 'starting' || job.state === 'running';
+}
+
+/**
+ * ポップアップに表示するジョブを選ぶ。
+ * ダウンロードはタブと無関係に続くため、どのタブで始めたものでも表示する。
+ * 途中のものは常に、終わったものは終わってから一定時間だけ表示する。
+ * 新しい順に並べ、開いているタブ以外で始めたものには fromOtherTab を付ける。
+ */
+export function visibleJobs(jobs, tabId, now) {
+  return [...jobs]
+    .filter((j) => isActiveJob(j) || now - (j.finishedAt || j.startedAt || 0) < FINISHED_JOB_TTL_MS)
+    .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0))
+    .map((j) => ({ ...j, fromOtherTab: j.tabId !== tabId }));
+}

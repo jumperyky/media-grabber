@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { parseM3U8, parseAttributes } from '../extension/lib/m3u8.js';
 import { parseMPD, parseISODuration, fillTemplate } from '../extension/lib/mpd.js';
 import { downloadHls, downloadDash, probeStream, downloadRanged, rangeChunkSize, DownloadError } from '../extension/lib/downloader.js';
-import { classifyMedia, sniffContainer, suggestFilename, mergeCommand, estimateBytes } from '../extension/lib/util.js';
+import { classifyMedia, sniffContainer, suggestFilename, mergeCommand, estimateBytes, visibleJobs, FINISHED_JOB_TTL_MS } from '../extension/lib/util.js';
 
 /** パートのセグメント配列を 1 本の Buffer にする（検証用）。 */
 const partBuf = (p) => Buffer.concat(p.chunks.map((c) => Buffer.from(c)));
@@ -370,6 +370,26 @@ async function main() {
       await downloadRanged(base + '/direct/sample.mp4', 0, { fetchFn: (url, o) => fetch(url, o) });
     } catch (err) { noSizeError = err; }
     check('サイズ不明なら中止する', noSizeError instanceof DownloadError && noSizeError.code === 'NO_SIZE');
+
+    // ---------------------------------------------------------------
+    section('ポップアップに表示するジョブ');
+    const T = 1_000_000_000;
+    const jobList = [
+      { id: 1, tabId: 1, state: 'running', startedAt: T - 3 * FINISHED_JOB_TTL_MS },
+      { id: 2, tabId: 2, state: 'starting', startedAt: T - 1000 },
+      { id: 3, tabId: 2, state: 'done', startedAt: T - 2 * FINISHED_JOB_TTL_MS, finishedAt: T - 60 * 1000 },
+      { id: 4, tabId: 1, state: 'error', startedAt: T - 3 * FINISHED_JOB_TTL_MS, finishedAt: T - FINISHED_JOB_TTL_MS },
+      { id: 5, tabId: 3, state: 'done', startedAt: T - 2000 },
+    ];
+    const shown = visibleJobs(jobList, 1, T);
+    const shownIds = shown.map((j) => j.id);
+    check('別のタブで始めたダウンロード中のものも表示する', shownIds.includes(2), shownIds.join(','));
+    check('長時間かかっているダウンロード中のものも表示し続ける', shownIds.includes(1), shownIds.join(','));
+    check('終了から 10 分以内のものは別のタブのものでも表示する', shownIds.includes(3) && shownIds.includes(5), shownIds.join(','));
+    check('終了から 10 分たったものは表示しない', !shownIds.includes(4), shownIds.join(','));
+    check('開始が新しい順に並ぶ', shownIds.join(',') === '2,5,3,1', shownIds.join(','));
+    check('別のタブのものに印を付ける',
+      shown.find((j) => j.id === 2).fromOtherTab === true && shown.find((j) => j.id === 1).fromOtherTab === false);
 
     // ---------------------------------------------------------------
     console.log('\n===================================');

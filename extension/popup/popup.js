@@ -305,6 +305,13 @@ function renderJob(job) {
   head.append(el('span', 'job-state ' + job.state, stateText));
   node.append(head);
 
+  // 別のタブで始めたもの。ページを移動・タブを閉じてもダウンロードは続くため表示している
+  if (job.fromOtherTab) {
+    let host = '';
+    try { host = new URL(job.pageUrl).hostname; } catch { /* ページの URL が無い場合 */ }
+    node.append(el('div', 'item-meta', '別のタブで開始' + (host ? ' · ' + host : '')));
+  }
+
   if (job.state === 'running' || job.state === 'starting') {
     const p = job.progress || { completed: 0, total: 0, bytes: 0 };
     const bar = el('div', 'bar');
@@ -361,8 +368,8 @@ function renderJob(job) {
 }
 
 function renderJobs(jobs) {
-  const recent = jobs.filter((j) => j.state !== 'done' || Date.now() - j.startedAt < 10 * 60 * 1000);
-  jobsEl.replaceChildren(...recent.map(renderJob));
+  // 表示するものは background 側で選んでいる（別のタブのもの・終了後 10 分まで）
+  jobsEl.replaceChildren(...jobs.map(renderJob));
 }
 
 // ---------------------------------------------------------------------------
