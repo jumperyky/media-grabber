@@ -327,8 +327,8 @@ async function resolveSavedPath(downloadId, timeoutMs = 8000) {
 }
 
 /** 保存された実際のファイル名（フォルダーを除く）。 */
-async function resolveSavedName(downloadId) {
-  const full = await resolveSavedPath(downloadId);
+async function resolveSavedName(downloadId, timeoutMs) {
+  const full = await resolveSavedPath(downloadId, timeoutMs);
   return full ? full.split(/[\\/]/).pop() : null;
 }
 
@@ -452,7 +452,8 @@ async function startDownload({ tabId, itemId, variantIndex }) {
       }
       // 実際の保存先を控えて、設定した場所と食い違っていないか確認できるようにする
       const savedDir = files.length ? await resolveSavedDir(files[0].downloadId) : null;
-      const warning = await detectRenamed(files);
+      // 保存ダイアログでは利用者が自由に名前を変えられるので、ダイアログを出さない .bat だけを確かめる
+      const warning = await detectRenamed(settings.saveAs ? files.filter((f) => f.role === 'helper') : files);
       setJob(jobId, { state: 'done', files, savedDir, warning });
     } catch (err) {
       await clearRefererRule(jobId);

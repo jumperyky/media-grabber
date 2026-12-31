@@ -104,6 +104,8 @@ const filenameListeners = new Set();
 const suggestedByUrl = new Map();
 /** 名前がまだ決まらない URL。応答の遅いサーバーを再現する */
 const slowUrls = new Set();
+/** 保存ダイアログを出す URL -> 入力した名前で保存を確定する関数 */
+const dialogs = new Map();
 
 function askFilename(item) {
   let suggested = 'NOT_CALLED';
@@ -149,7 +151,9 @@ globalThis.chrome = {
         }));
         savedPaths[id] = DOWNLOAD_ROOT + opts.filename.split('/').join(SEP);
       };
-      if (slowUrls.has(opts.url)) setTimeout(settle, 600);
+      if (dialogs.has(opts.url)) {
+        dialogs.set(opts.url, (name) => { savedPaths[id] = DOWNLOAD_ROOT + name; });
+      } else if (slowUrls.has(opts.url)) setTimeout(settle, 600);
       else settle();
       return id;
     },
@@ -330,6 +334,47 @@ check('遅れて決まる直リンクにも名乗る',
   JSON.stringify(suggestedByUrl.get(directItem.url)));
 check('すべて決まったら割り込みをやめる', filenameListeners.size === 0);
 slowUrls.clear();
+
+// ---------------------------------------------------------------------------
+// 保存ダイアログで名前を変えられたとき、.bat が変えたあとの名前を指すこと
+section('4c. 保存ダイアログの入力に時間がかかる場合');
+
+await sendToBackground({
+  type: 'SAVE_SETTINGS',
+  settings: { subfolder: 'MediaGrabber', saveAs: true, concurrency: 6 },
+});
+const dialogUrls = ['blob:chrome-extension://x/v', 'blob:chrome-extension://x/a'];
+dialogUrls.forEach((url) => dialogs.set(url, null));
+calls.downloads.length = 0;
+for (const id of Object.keys(savedPaths)) delete savedPaths[id];
+
+const realNow = Date.now;
+const dialogJob = await sendToBackground({ type: 'START_DOWNLOAD', tabId: TAB, itemId: hlsItem.id });
+await new Promise((r) => setTimeout(r, 200));
+// 入力に 1 分かかったことにする（実際には待たない）
+Date.now = () => realNow() + 60 * 1000;
+await new Promise((r) => setTimeout(r, 400));
+check('入力が終わるまで .bat を保存しない', calls.downloads.length === 2,
+  calls.downloads.map((d) => d.filename).join(' | '));
+dialogs.get(dialogUrls[0])?.('renamed-v.mp4');
+dialogs.get(dialogUrls[1])?.('renamed-a.mp4');
+await new Promise((r) => setTimeout(r, 600));
+Date.now = realNow;
+
+const dialogBat = calls.downloads.find((d) => d.url.startsWith('data:'));
+const dialogBatText = dialogBat ? Buffer.from(dialogBat.url.split(',')[1], 'base64').toString('latin1') : '';
+check('.bat に変えたあとの名前が入る',
+  dialogBatText.includes('renamed-v.mp4') && dialogBatText.includes('renamed-a.mp4'),
+  dialogBat && dialogBat.filename);
+const dialogDone = (await sendToBackground({ type: 'LIST', tabId: TAB })).jobs.find((j) => j.id === dialogJob.jobId);
+check('自分で変えた名前を「書き換えられた」と警告しない',
+  dialogDone?.state === 'done' && !dialogDone.warning, JSON.stringify(dialogDone));
+
+dialogs.clear();
+await sendToBackground({
+  type: 'SAVE_SETTINGS',
+  settings: { subfolder: 'MediaGrabber', saveAs: false, concurrency: 6 },
+});
 
 // ---------------------------------------------------------------------------
 section('5. エラーと後片付け');
