@@ -97,7 +97,18 @@ function listenerSlot(assign) {
 }
 
 let offscreenResponder = async () => ({ ok: false, error: 'stub 未設定' });
-let determiningFilenameListener = null;
+/** 登録中の onDeterminingFilename リスナー（実際の Chrome と同じく重複は 1 つにまとまる） */
+const filenameListeners = new Set();
+/** ダウンロードの URL -> 名前を決めるときに名乗られた内容 */
+const suggestedByUrl = new Map();
+/** 名前がまだ決まらない URL。応答の遅いサーバーを再現する */
+const slowUrls = new Set();
+
+function askFilename(item) {
+  let suggested = 'NOT_CALLED';
+  for (const fn of filenameListeners) fn(item, (s2) => { suggested = s2; });
+  return suggested;
+}
 
 globalThis.chrome = {
   runtime: {
@@ -131,12 +142,22 @@ globalThis.chrome = {
     download: async (opts) => {
       calls.downloads.push(opts);
       const id = calls.downloads.length;
-      savedPaths[id] = DOWNLOAD_ROOT + opts.filename.split('/').join(SEP);
+      const settle = () => {
+        suggestedByUrl.set(opts.url, askFilename({
+          byExtensionId: chrome.runtime.id, url: opts.url, finalUrl: opts.url,
+        }));
+        savedPaths[id] = DOWNLOAD_ROOT + opts.filename.split('/').join(SEP);
+      };
+      if (slowUrls.has(opts.url)) setTimeout(settle, 600);
+      else settle();
       return id;
     },
     // 保存後のファイル名・保存先を引く。実際の Chrome と同じく絶対パスを返す。
     search: async ({ id }) => (savedPaths[id] ? [{ id, filename: savedPaths[id] }] : []),
-    onDeterminingFilename: listenerSlot((fn) => { determiningFilenameListener = fn; }),
+    onDeterminingFilename: {
+      addListener: (fn) => filenameListeners.add(fn),
+      removeListener: (fn) => filenameListeners.delete(fn),
+    },
   },
   offscreen: {
     createDocument: async () => { calls.offscreenCreated += 1; },
@@ -150,6 +171,7 @@ await import(pathToFileURL(path.join(extDir, 'background.js')).href);
 
 check('webRequest リスナーを登録した', typeof headersListener === 'function');
 check('メッセージリスナーを登録した', typeof messageListener === 'function');
+check('起動しただけではファイル名の決定に割り込まない', filenameListeners.size === 0);
 
 /** background にメッセージを送って応答を受け取る。 */
 function sendToBackground(msg, sender = {}) {
@@ -273,22 +295,13 @@ check('実際の保存先を控える',
   doneJob && doneJob.savedDir === DOWNLOAD_ROOT + 'MediaGrabber', doneJob && doneJob.savedDir);
 
 // ---------------------------------------------------------------------------
-// 他の拡張機能（Video Download Helper など）が onDeterminingFilename で
-// suggest() を引数なしで呼ぶと、download() に渡した filename が捨てられ、
-// blob URL の UUID や "ダウンロード" で保存されてしまう。自分で名乗り返せるか。
-section('4b. ファイル名を他の拡張機能に奪われないこと');
-check('onDeterminingFilename を購読している', typeof determiningFilenameListener === 'function');
-
-function askFilename(item) {
-  let suggested = 'NOT_CALLED';
-  determiningFilenameListener(item, (s2) => { suggested = s2; });
-  return suggested;
-}
+// 他の拡張機能が onDeterminingFilename を聞いていると、download() に渡した
+// filename が捨てられ、blob URL の UUID や "ダウンロード" で保存されてしまう。
+// 自分の分は名乗り返しつつ、こちらが他の拡張機能の名前を消さないか。
+section('4b. ファイル名を奪われず、奪いもしないこと');
 
 const videoDl = calls.downloads[0];
-const suggestedVideo = askFilename({
-  byExtensionId: chrome.runtime.id, url: videoDl.url, finalUrl: videoDl.url,
-});
+const suggestedVideo = suggestedByUrl.get(videoDl.url);
 check('自分のダウンロードには希望のファイル名を名乗る',
   suggestedVideo && suggestedVideo.filename === 'MediaGrabber/サンプル動画のページ.video.mp4',
   JSON.stringify(suggestedVideo));
@@ -296,14 +309,26 @@ check('重複時の扱いも併せて指定する',
   suggestedVideo && suggestedVideo.conflictAction === 'uniquify');
 
 const batDl = calls.downloads[2];
-check('.bat（data URL）でも名乗る',
-  askFilename({ byExtensionId: chrome.runtime.id, url: batDl.url, finalUrl: batDl.url })
-    .filename === batDl.filename);
+check('.bat（data URL）でも名乗る', suggestedByUrl.get(batDl.url)?.filename === batDl.filename);
+check('名前が決まったら割り込みをやめる', filenameListeners.size === 0);
 
-check('他の拡張機能のダウンロードには口を出さない',
-  askFilename({ byExtensionId: 'other-extension', url: 'blob:x', finalUrl: 'blob:x' }) === 'NOT_CALLED');
-check('覚えのない URL には口を出さない',
+// 応答の遅い直リンクを待つ間に、別の保存が先に終わる場合
+slowUrls.add(directItem.url);
+suggestedByUrl.clear();
+await sendToBackground({ type: 'START_DOWNLOAD', tabId: TAB, itemId: directItem.id });
+await sendToBackground({ type: 'START_DOWNLOAD', tabId: TAB, itemId: hlsItem.id });
+await new Promise((r) => setTimeout(r, 200));
+check('先に終わった保存があっても、名前を待つ保存があれば割り込みを続ける', filenameListeners.size === 1);
+check('待っている間も、他の拡張機能のダウンロードには名乗らない',
+  askFilename({ byExtensionId: 'other-extension', url: directItem.url, finalUrl: directItem.url }) === 'NOT_CALLED');
+check('覚えのない URL には名乗らない',
   askFilename({ byExtensionId: chrome.runtime.id, url: 'blob:unknown', finalUrl: 'blob:unknown' }) === 'NOT_CALLED');
+await new Promise((r) => setTimeout(r, 900));
+check('遅れて決まる直リンクにも名乗る',
+  suggestedByUrl.get(directItem.url)?.filename === 'MediaGrabber/サンプル動画のページ.mp4',
+  JSON.stringify(suggestedByUrl.get(directItem.url)));
+check('すべて決まったら割り込みをやめる', filenameListeners.size === 0);
+slowUrls.clear();
 
 // ---------------------------------------------------------------------------
 section('5. エラーと後片付け');

@@ -178,38 +178,43 @@ function buildPath(subfolder, filename) {
 }
 
 /**
- * 自分が開始したダウンロードに付けたいファイル名。URL をキーにする。
+ * 自分が開始したダウンロードに付けたいファイル名。{ url, filename } の集まり。
  *
  * chrome.downloads.download() に渡す filename は「提案」でしかなく、
- * 他の拡張機能が downloads.onDeterminingFilename で suggest() を
- * 引数なしで呼ぶと破棄され、ブラウザ既定の名前（blob URL なら UUID、
- * data URL なら "ダウンロード"）で保存されてしまう。
- * 例: Video Download Helper は自分以外のダウンロードに対して suggest() を
- * 引数なしで呼ぶため、同時に有効だとこちらの名前が消える。
- * 自分の分は自分で名乗り返すことで取り戻す。
+ * 他の拡張機能が downloads.onDeterminingFilename を聞いていると破棄され、
+ * ブラウザ既定の名前（blob URL なら UUID、data URL なら "ダウンロード"）で
+ * 保存されてしまう。自分の分は自分で名乗り返すことで取り戻す。
+ *
+ * 聞いているだけで（suggest() を呼ばなくても）相手の名前を消してしまうため、
+ * 常駐させず、自分の保存の名前が決まるまでの間だけ登録する。
  */
-const pendingNames = new Map();
+const pendingNames = new Set();
 
-// MV3 の Service Worker は起動直後に同期でリスナーを登録する必要がある。
-chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
-  // 自分が始めたもの以外は口を出さない（他の拡張機能の邪魔をしない）
+function onDeterminingFilename(item, suggest) {
   if (item.byExtensionId !== chrome.runtime.id) return;
-  const key = pendingNames.has(item.url) ? item.url
-    : (pendingNames.has(item.finalUrl) ? item.finalUrl : null);
-  if (!key) return;
-  const filename = pendingNames.get(key);
-  pendingNames.delete(key);
-  suggest({ filename, conflictAction: 'uniquify' });
-});
+  const pending = [...pendingNames].find((p) => p.url === item.url || p.url === item.finalUrl);
+  if (pending) suggest({ filename: pending.filename, conflictAction: 'uniquify' });
+}
 
 /** 名前を名乗れるようにしたうえで chrome.downloads.download を呼ぶ。 */
 async function startSave(options) {
-  if (options.filename) pendingNames.set(options.url, options.filename);
+  const pending = { url: options.url, filename: options.filename };
+  const release = () => {
+    pendingNames.delete(pending);
+    // ほかに名前を待っている保存があるうちは外さない
+    if (!pendingNames.size) chrome.downloads.onDeterminingFilename.removeListener(onDeterminingFilename);
+  };
+
+  pendingNames.add(pending);
+  chrome.downloads.onDeterminingFilename.addListener(onDeterminingFilename);
   try {
-    return await chrome.downloads.download(options);
-  } finally {
-    // リスナーが呼ばれなかった場合に備えて残骸を片付ける
-    setTimeout(() => pendingNames.delete(options.url), 60000);
+    const downloadId = await chrome.downloads.download(options);
+    // 直リンクはサーバーの応答が来るまで名前が決まらない。呼び出し元は待たせない
+    resolveSavedPath(downloadId, 60000).catch(() => null).then(release);
+    return downloadId;
+  } catch (err) {
+    release();
+    throw err;
   }
 }
 
